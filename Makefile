@@ -1,136 +1,77 @@
-# 27OS Makefile
-# Build the complete operating system
+ARCH := x86_64
+KERNEL_TARGET := $(ARCH)-unknown-none
 
-CC := gcc
-LD := ld
+# Toolchain
 NASM := nasm
+LD := ld
+CARGO := cargo
 GRUB_MKRESCUE := grub-mkrescue
+QEMU := qemu-system-x86_64
 
-# Compiler flags
-CFLAGS := -ffreestanding -fno-builtin -fno-stack-protector -Wall -Wextra -m64
-LDFLAGS := -T build/link.ld -melf_x86_64
-NASMFLAGS := -f elf64
+# Paths
+BOOT_ASM := boot/boot.asm
+BOOT_OBJ := build/boot.o
+LINKER_SCRIPT := linker.ld
+RUST_LIB := target/$(KERNEL_TARGET)/release/libkernel_27os.a
+KERNEL_ELF := build/27os.elf
+ISO_DIR := build/isofiles
+OS_ISO := build/27OS.iso
 
-# Directories
-BUILD_DIR := build
-SRC_DIR := .
-OBJ_DIR := $(BUILD_DIR)/obj
+.PHONY: all build kernel bootloader link iso run run-display debug clean
 
-# Source files
-BOOT_SRC := boot/boot.asm
-KERNEL_SRC := kernel/kernel.c
-VGA_SRC := drivers/vga.c
-MEMORY_SRC := kernel/memory.c
-LIBC_SRC := libc/stdio.c libc/string.c libc/stdlib.c libc/ctype.c
-INTERRUPT_SRC := kernel/interrupt.c
-KEYBOARD_SRC := drivers/keyboard.c
-SHELL_SRC := shell/shell.c shell/builtins.c
-FILESYSTEM_SRC := drivers/disk.c filesystem/fat32.c filesystem/inode.c
-PROCESS_SRC := kernel/process.c kernel/pit.c
+all: build
 
-# Object files
-BOOT_OBJ := $(OBJ_DIR)/boot.o
-KERNEL_OBJ := $(OBJ_DIR)/kernel.o
-VGA_OBJ := $(OBJ_DIR)/vga.o
-MEMORY_OBJ := $(OBJ_DIR)/memory.o
-LIBC_OBJS := $(patsubst %.c,$(OBJ_DIR)/%.o,$(notdir $(LIBC_SRC)))
-INTERRUPT_OBJ := $(OBJ_DIR)/interrupt.o
-KEYBOARD_OBJ := $(OBJ_DIR)/keyboard.o
-SHELL_OBJS := $(patsubst %.c,$(OBJ_DIR)/%.o,$(notdir $(SHELL_SRC)))
-FILESYSTEM_OBJS := $(patsubst %.c,$(OBJ_DIR)/%.o,$(notdir $(FILESYSTEM_SRC)))
-PROCESS_OBJS := $(patsubst %.c,$(OBJ_DIR)/%.o,$(notdir $(PROCESS_SRC)))
+build: iso
+	@echo "========================================="
+	@echo "  27OS Build Complete: $(OS_ISO)"
+	@echo "========================================="
 
-# For Phase 1, comment out later phase files
-PHASE1_OBJS := $(BOOT_OBJ) $(KERNEL_OBJ) $(VGA_OBJ) $(MEMORY_OBJ) $(LIBC_OBJS)
+# Compile the Rust microkernel into a static library
+kernel:
+	@echo "[RUST] Compiling 27OS Microkernel..."
+	$(CARGO) build --target $(KERNEL_TARGET) --release
 
-# For now, just Phase 1
-ALL_OBJS := $(PHASE1_OBJS)
+# Assemble the Multiboot2 bootloader
+bootloader:
+	@echo "[NASM] Assembling Stage-1 Bootloader..."
+	@mkdir -p build
+	$(NASM) -f elf64 $(BOOT_ASM) -o $(BOOT_OBJ)
 
-# Output files
-KERNEL_ELF := $(BUILD_DIR)/27os.elf
-KERNEL_BIN := $(BUILD_DIR)/27os.bin
-ISO_FILE := $(BUILD_DIR)/27os.iso
+# Link boot object + Rust static library into a single ELF kernel
+link: kernel bootloader
+	@echo "[LD] Linking 27OS Kernel ELF..."
+	$(LD) -n -o $(KERNEL_ELF) -T $(LINKER_SCRIPT) $(BOOT_OBJ) $(RUST_LIB)
 
-# Default target
-.PHONY: all clean iso qemu help
+# Create a bootable ISO using GRUB (required for Multiboot2 framebuffer)
+iso: link
+	@echo "[GRUB] Creating bootable ISO..."
+	@mkdir -p $(ISO_DIR)/boot/grub
+	cp $(KERNEL_ELF) $(ISO_DIR)/boot/27os.elf
+	@echo 'set timeout=0'                       >  $(ISO_DIR)/boot/grub/grub.cfg
+	@echo 'set default=0'                       >> $(ISO_DIR)/boot/grub/grub.cfg
+	@echo 'set gfxpayload=1024x768x32'          >> $(ISO_DIR)/boot/grub/grub.cfg
+	@echo ''                                    >> $(ISO_DIR)/boot/grub/grub.cfg
+	@echo 'menuentry "27OS v0.1.0" {'           >> $(ISO_DIR)/boot/grub/grub.cfg
+	@echo '    multiboot2 /boot/27os.elf'       >> $(ISO_DIR)/boot/grub/grub.cfg
+	@echo '    boot'                            >> $(ISO_DIR)/boot/grub/grub.cfg
+	@echo '}'                                   >> $(ISO_DIR)/boot/grub/grub.cfg
+	$(GRUB_MKRESCUE) -o $(OS_ISO) $(ISO_DIR) 2>/dev/null
 
-all: $(KERNEL_ELF)
-	@echo "✅ 27OS kernel built successfully!"
+# Boot 27OS in QEMU with serial output piped to terminal (headless)
+run: build
+	@echo "[QEMU] Booting 27OS..."
+	$(QEMU) -cdrom $(OS_ISO) -serial stdio -display none -no-reboot -no-shutdown
 
-# Create build directories
-$(BUILD_DIR):
-	@mkdir -p $(BUILD_DIR)
-	@mkdir -p $(OBJ_DIR)
+# Boot 27OS in QEMU with VGA window visible (to see the Shattered GUI)
+run-display: build
+	@echo "[QEMU] Booting 27OS (with display)..."
+	$(QEMU) -cdrom $(OS_ISO) -serial stdio -no-reboot -no-shutdown
 
-# Bootloader
-$(BOOT_OBJ): boot/boot.asm | $(BUILD_DIR)
-	@echo "🔨 Assembling bootloader..."
-	@$(NASM) $(NASMFLAGS) boot/boot.asm -o $(BOOT_OBJ)
+# Debug mode: QEMU pauses at start, waiting for GDB on port 1234
+debug: build
+	@echo "[QEMU] Starting 27OS in Debug Mode (GDB on port 1234)..."
+	$(QEMU) -cdrom $(OS_ISO) -serial stdio -display none -s -S -no-reboot -no-shutdown
 
-# Kernel
-$(KERNEL_OBJ): kernel/kernel.c | $(BUILD_DIR)
-	@echo "🔨 Compiling kernel..."
-	@$(CC) $(CFLAGS) -c kernel/kernel.c -o $(KERNEL_OBJ)
-
-# VGA Driver
-$(OBJ_DIR)/vga.o: drivers/vga.c | $(BUILD_DIR)
-	@echo "🔨 Compiling VGA driver..."
-	@$(CC) $(CFLAGS) -c drivers/vga.c -o $(OBJ_DIR)/vga.o
-
-# Memory Manager
-$(MEMORY_OBJ): kernel/memory.c | $(BUILD_DIR)
-	@echo "🔨 Compiling memory manager..."
-	@$(CC) $(CFLAGS) -c kernel/memory.c -o $(MEMORY_OBJ)
-
-# Libc functions
-$(OBJ_DIR)/stdio.o: libc/stdio.c | $(BUILD_DIR)
-	@echo "🔨 Compiling stdio..."
-	@$(CC) $(CFLAGS) -c libc/stdio.c -o $(OBJ_DIR)/stdio.o
-
-$(OBJ_DIR)/string.o: libc/string.c | $(BUILD_DIR)
-	@echo "🔨 Compiling string..."
-	@$(CC) $(CFLAGS) -c libc/string.c -o $(OBJ_DIR)/string.o
-
-$(OBJ_DIR)/stdlib.o: libc/stdlib.c | $(BUILD_DIR)
-	@echo "🔨 Compiling stdlib..."
-	@$(CC) $(CFLAGS) -c libc/stdlib.c -o $(OBJ_DIR)/stdlib.o
-
-$(OBJ_DIR)/ctype.o: libc/ctype.c | $(BUILD_DIR)
-	@echo "🔨 Compiling ctype..."
-	@$(CC) $(CFLAGS) -c libc/ctype.c -o $(OBJ_DIR)/ctype.o
-
-# Link kernel
-$(KERNEL_ELF): $(ALL_OBJS)
-	@echo "🔗 Linking kernel..."
-	@$(LD) $(LDFLAGS) -o $(KERNEL_ELF) $(ALL_OBJS)
-	@echo "✅ Kernel linked successfully!"
-
-# Create ISO
-iso: $(KERNEL_ELF)
-	@echo "📀 Creating ISO image..."
-	@mkdir -p $(BUILD_DIR)/isodir/boot/grub
-	@cp $(KERNEL_ELF) $(BUILD_DIR)/isodir/boot/
-	@cp build/grub.cfg $(BUILD_DIR)/isodir/boot/grub/
-	@$(GRUB_MKRESCUE) -o $(ISO_FILE) $(BUILD_DIR)/isodir
-	@echo "✅ ISO created: $(ISO_FILE)"
-
-# Run in QEMU
-qemu: iso
-	@echo "🎮 Starting QEMU..."
-	@qemu-system-x86_64 -cdrom $(ISO_FILE) -m 256M
-
-# Clean build artifacts
 clean:
-	@echo "🧹 Cleaning build artifacts..."
-	@rm -rf $(BUILD_DIR)
-	@echo "✅ Clean complete!"
-
-# Help
-help:
-	@echo "27OS Build System"
-	@echo "================="
-	@echo "make all       - Build kernel (Phase 1)"
-	@echo "make iso       - Create bootable ISO"
-	@echo "make qemu      - Build and run in QEMU"
-	@echo "make clean     - Remove build artifacts"
-	@echo "make help      - Show this message"
+	$(CARGO) clean
+	rm -rf build/

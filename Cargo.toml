@@ -1,0 +1,20 @@
+[package]
+name = "kernel-27os"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "kernel_27os"
+crate-type = ["staticlib"]
+path = "src/main.rs"
+
+[dependencies]
+spin = "0.9.8"
+uart_16550 = "0.3.2"
+x86_64 = "0.15.2"
+pic8259 = "0.11.0"
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+lto = true

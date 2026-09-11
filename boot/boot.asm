@@ -8,24 +8,27 @@
 ; GRUB will load the kernel into memory and pass control to our entry point.
 
 section .multiboot_header
+align 8                          ; Multiboot2 requires 8-byte alignment
 header_start:
-    ; Multiboot2 magic number - identifies this as a Multiboot2 kernel
     dd 0xe85250d6                ; Magic number (required)
-    
-    ; Architecture: 0 = 32-bit protected mode of i386
     dd 0                         ; Architecture (0 = i386)
-    
-    ; Header length (from header_start to header_end)
-    dd header_end - header_start
-    
-    ; Checksum: -(magic + architecture + header_length)
-    ; This ensures the sum of magic, arch, length, and checksum equals zero
-    dd 0x100000000 - (0xe85250d6 + 0 + (header_end - header_start))
-    
-    ; End tag - required to terminate the header
-    dw 0    ; type
-    dw 0    ; flags
-    dd 8    ; size
+    dd header_end - header_start ; Header length
+    dd 0x100000000 - (0xe85250d6 + 0 + (header_end - header_start)) ; Checksum
+
+    ; Framebuffer tag — request 1024x768x32 linear graphics mode
+    align 8
+    dw 5                         ; type = framebuffer
+    dw 0                         ; flags = 0 (required, not optional)
+    dd 20                        ; size
+    dd 1024                      ; width
+    dd 768                       ; height
+    dd 32                        ; depth
+
+    ; End tag
+    align 8
+    dw 0                         ; type = end
+    dw 0                         ; flags
+    dd 8                         ; size
 header_end:
 
 ; ============================================================================
@@ -43,11 +46,11 @@ p4_table:
 p3_table:
     resb 4096    ; Page-Directory Pointer Table (PDPT)
 p2_table:
-    resb 4096    ; Page-Directory Table (PDT)
+    resb 16384   ; 4 Page-Directory Tables (PDT) for 4GB
 
-; Stack space - grows downward from stack_top
+; Stack space - 64 KB (generous for kernel init + graphics rendering)
 stack_bottom:
-    resb 16384   ; 16 KB stack
+    resb 65536   ; 64 KB stack
 stack_top:
 
 ; ============================================================================
@@ -84,11 +87,11 @@ section .text
 bits 32                      ; GRUB boots us in 32-bit protected mode
 
 global _start                ; Make _start visible to the linker
-extern kernel_main           ; kernel_main is defined in C code
 
 _start:
     ; GRUB has loaded us and we're now in 32-bit protected mode
-    ; EBX contains the physical address of the Multiboot2 information structure
+    ; EAX = Multiboot2 magic (0x36d76289)
+    ; EBX = Physical address of the Multiboot2 information structure
     
     ; Set up the stack pointer
     ; The stack grows downward, so we point ESP to the top
@@ -188,32 +191,44 @@ check_long_mode:
     jmp error
 
 ; ----------------------------------------------------------------------------
-; setup_page_tables: Create identity-mapped page tables for first 2MB
+; setup_page_tables: Create identity-mapped page tables for first 4GB
+; This covers all physical memory QEMU assigns, including VGA framebuffer MMIO.
 ; ----------------------------------------------------------------------------
 setup_page_tables:
-    ; We'll create a simple identity mapping for the first 2MB of memory
-    ; This means virtual address X maps to physical address X
+    ; We'll create a simple identity mapping for the first 4GB of memory
     
     ; Map P4[0] -> P3
     mov eax, p3_table
     or eax, 0b11         ; Set present and writable bits
     mov [p4_table], eax
     
-    ; Map P3[0] -> P2
+    ; Map P3[0..3] -> P2[0..3]  (4 entries = 4GB)
     mov eax, p2_table
-    or eax, 0b11         ; Set present and writable bits
+    or eax, 0b11
     mov [p3_table], eax
     
-    ; Map each P2 entry to a 2MB page
+    mov eax, p2_table + 4096
+    or eax, 0b11
+    mov [p3_table + 8], eax
+    
+    mov eax, p2_table + 8192
+    or eax, 0b11
+    mov [p3_table + 16], eax
+    
+    mov eax, p2_table + 12288
+    or eax, 0b11
+    mov [p3_table + 24], eax
+    
+    ; Map each P2 entry to a 2MB huge page (2048 entries total for 4GB)
     mov ecx, 0           ; Counter
 .map_p2_table:
     mov eax, 0x200000    ; 2MB page size
-    mul ecx              ; EAX = page address (ECX * 2MB)
+    mul ecx              ; EDX:EAX = page address (ECX * 2MB)
     or eax, 0b10000011   ; Set present, writable, and huge page bits
     mov [p2_table + ecx * 8], eax
     
     inc ecx
-    cmp ecx, 512         ; Map 512 entries (512 * 2MB = 1GB)
+    cmp ecx, 2048        ; Map 2048 entries (2048 * 2MB = 4GB)
     jne .map_p2_table
     
     ret
@@ -267,6 +282,9 @@ error:
 ; ============================================================================
 bits 64                  ; Now we're in 64-bit mode!
 
+; The Rust kernel entry point (defined in src/main.rs)
+extern rust_main
+
 long_mode_start:
     ; We're now in 64-bit long mode!
     
@@ -278,14 +296,14 @@ long_mode_start:
     mov fs, ax           ; FS segment
     mov gs, ax           ; GS segment
     
-    ; Set up the stack at 0x200000 as required
-    mov rsp, 0x200000
+    ; Set up the stack at stack_top (defined in BSS)
+    mov rsp, stack_top
     
-    ; Call the kernel main function
+    ; Call the Rust kernel entry point
     ; RDI still contains the Multiboot2 info pointer from earlier
-    call kernel_main
+    call rust_main
     
-    ; If kernel_main returns, hang the CPU
+    ; If rust_main returns, hang the CPU
     cli                  ; Clear interrupts
     hlt                  ; Halt the CPU
 .hang:
